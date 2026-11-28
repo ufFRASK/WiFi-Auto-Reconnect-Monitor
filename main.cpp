@@ -41,6 +41,7 @@
 #define WM_PING_DONE      (WM_USER + 2)
 #define WM_STATUS_UPDATE  (WM_USER + 3)
 #define WM_NETINFO_DONE   (WM_USER + 4)
+#define WM_SHOW_SETTINGS  (WM_USER + 5)
 
 // 托盘菜单与定时器 ID
 #define ID_MENU_SETTINGS  1001
@@ -168,6 +169,8 @@ struct AppConfig {
 // 全局句柄与同步对象
 HINSTANCE g_hInst = NULL;
 NOTIFYICONDATA g_nid;
+UINT g_wmTaskbarCreated = 0;
+bool g_trayIconAdded = false;
 HWND g_hTrayWnd = NULL;
 HWND g_hSettingsWnd = NULL;
 HWND g_hLogWnd = NULL;
@@ -2060,13 +2063,73 @@ void ShowSettingsWindow() {
 // ==========================================
 // 9. 隐藏托盘主窗口过程
 // ==========================================
+typedef BOOL (WINAPI *PFN_ChangeWindowMessageFilter)(UINT, DWORD);
+
+void AllowUipiMessage(UINT msg) {
+    if (msg == 0) return;
+    HMODULE hUser32 = GetModuleHandle("user32.dll");
+    if (!hUser32) return;
+    PFN_ChangeWindowMessageFilter pfn =
+        (PFN_ChangeWindowMessageFilter)GetProcAddress(hUser32, "ChangeWindowMessageFilter");
+    if (pfn) {
+        pfn(msg, 1 /* MSGFLT_ADD */);
+    }
+}
+
+bool EnsureTrayIcon(bool forceReadd) {
+    if (!g_hTrayWnd) return false;
+    if (FindWindow("Shell_TrayWnd", NULL) == NULL) {
+        g_trayIconAdded = false;
+        return false;
+    }
+
+    AppConfig cfg = GetConfigSnapshot();
+    ZeroMemory(&g_nid, sizeof(g_nid));
+    g_nid.cbSize = sizeof(NOTIFYICONDATA);
+    g_nid.hWnd = g_hTrayWnd;
+    g_nid.uID = 100;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uCallbackMessage = WM_TRAYICON;
+    g_nid.hIcon = g_hSmallIcon;
+    std::string tip = cfg.ssid.empty()
+        ? "WiFi自动重连监控 (未配置)"
+        : ("WiFi自动重连监控 (" + cfg.ssid + ")");
+    strncpy(g_nid.szTip, tip.c_str(), sizeof(g_nid.szTip) - 1);
+
+    if (forceReadd) {
+        Shell_NotifyIcon(NIM_DELETE, &g_nid);
+    }
+
+    BOOL ok = Shell_NotifyIcon(NIM_ADD, &g_nid);
+    if (!ok && !forceReadd) {
+        // 若图标已存在导致 NIM_ADD 失败，则尝试更新
+        ok = Shell_NotifyIcon(NIM_MODIFY, &g_nid);
+    }
+    bool wasAdded = g_trayIconAdded;
+    g_trayIconAdded = (ok == TRUE);
+    if (g_trayIconAdded && !wasAdded) {
+        WriteLog("系统托盘图标已注册。");
+    }
+    return g_trayIconAdded;
+}
+
 LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (g_wmTaskbarCreated != 0 && uMsg == g_wmTaskbarCreated) {
+        g_trayIconAdded = false;
+        EnsureTrayIcon(true);
+        return 0;
+    }
+
     switch (uMsg) {
     case WM_TIMER:
         if (wParam == TIMER_CHECK_ID && !g_isChecking && g_isRunning) {
             g_isChecking = true;
             StartBackgroundThread(CheckNetworkThread);
         } else if (wParam == TIMER_TICK_ID && g_isRunning) {
+            // 若开机自启时任务栏尚未就绪导致托盘图标未注册，每秒自动重试直到成功
+            if (!g_trayIconAdded) {
+                EnsureTrayIcon(false);
+            }
             // 每秒更新一次冷却倒计时
             if (g_isStopped && !g_isManualStop && g_cooldownRemainSec > 0) {
                 g_cooldownRemainSec--;
@@ -2082,6 +2145,11 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
             }
         }
         break;
+
+    case WM_SHOW_SETTINGS:
+        EnsureTrayIcon(true);
+        ShowSettingsWindow();
+        return 0;
 
     case WM_TRAYICON:
         if (lParam == WM_LBUTTONDBLCLK) {
@@ -2242,7 +2310,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     HANDLE hSingleMutex = CreateMutex(NULL, FALSE, "Local\\WiFiAutoReconnectMonitor_SingleInstance");
     if (hSingleMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        MessageBox(NULL, "WiFi 自动重连监控程序已在后台运行，请查看系统托盘图标。", "提示", MB_OK | MB_ICONINFORMATION);
+        HWND hExisting = FindWindow("WiFiMonitorTrayClass", "WiFiMonitor");
+        if (hExisting) {
+            PostMessage(hExisting, WM_SHOW_SETTINGS, 0, 0);
+        } else {
+            MessageBox(NULL, "WiFi 自动重连监控程序已在后台运行，请查看系统托盘图标。", "提示", MB_OK | MB_ICONINFORMATION);
+        }
         CloseHandle(hSingleMutex);
         DeleteCriticalSection(&g_csConfig);
         DeleteCriticalSection(&g_csLog);
@@ -2310,19 +2383,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     wcStartup.lpszClassName = "WiFiStartupModeClass";
     RegisterClassEx(&wcStartup);
 
-    g_hTrayWnd = CreateWindow("WiFiMonitorTrayClass", "WiFiMonitor", 0, 0, 0, 0, 0,
-        HWND_MESSAGE, NULL, hInstance, NULL);
+    // 注册任务栏创建/重建广播消息并放行 UIPI（管理员权限进程接收 explorer.exe 广播所需）
+    g_wmTaskbarCreated = RegisterWindowMessage("TaskbarCreated");
+    AllowUipiMessage(g_wmTaskbarCreated);
+    AllowUipiMessage(WM_SHOW_SETTINGS);
 
-    ZeroMemory(&g_nid, sizeof(g_nid));
-    g_nid.cbSize = sizeof(NOTIFYICONDATA);
-    g_nid.hWnd = g_hTrayWnd;
-    g_nid.uID = 100;
-    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    g_nid.uCallbackMessage = WM_TRAYICON;
-    g_nid.hIcon = g_hSmallIcon;
-    std::string tip = g_config.ssid.empty() ? "WiFi自动重连监控 (未配置)" : ("WiFi自动重连监控 (" + g_config.ssid + ")");
-    strncpy(g_nid.szTip, tip.c_str(), sizeof(g_nid.szTip) - 1);
-    Shell_NotifyIcon(NIM_ADD, &g_nid);
+    // 必须使用隐藏顶层窗口而非 HWND_MESSAGE，才能收到 TaskbarCreated 广播和 FindWindow 唤醒
+    g_hTrayWnd = CreateWindowEx(WS_EX_TOOLWINDOW, "WiFiMonitorTrayClass", "WiFiMonitor",
+        WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, hInstance, NULL);
+
+    if (!EnsureTrayIcon(false)) {
+        WriteLog("当前任务栏尚未就绪，将等待任务栏启动后自动注册托盘图标。");
+    }
 
     SetTimer(g_hTrayWnd, TIMER_CHECK_ID, (UINT)(g_config.checkIntervalSec * 1000), NULL);
     SetTimer(g_hTrayWnd, TIMER_TICK_ID, 1000, NULL);
