@@ -41,7 +41,6 @@
 #define WM_PING_DONE      (WM_USER + 2)
 #define WM_STATUS_UPDATE  (WM_USER + 3)
 #define WM_NETINFO_DONE   (WM_USER + 4)
-#define WM_SHOW_SETTINGS  (WM_USER + 5)
 
 // 托盘菜单与定时器 ID
 #define ID_MENU_SETTINGS  1001
@@ -170,6 +169,9 @@ struct AppConfig {
 HINSTANCE g_hInst = NULL;
 NOTIFYICONDATA g_nid;
 UINT g_wmTaskbarCreated = 0;
+UINT g_wmShowSettings = 0;
+static const WPARAM SHOW_SETTINGS_MAGIC_W = 0x57494649;
+static const LPARAM SHOW_SETTINGS_MAGIC_L = 0x4D4F4E49;
 bool g_trayIconAdded = false;
 HWND g_hTrayWnd = NULL;
 HWND g_hSettingsWnd = NULL;
@@ -2120,6 +2122,13 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    if (g_wmShowSettings != 0 && uMsg == g_wmShowSettings &&
+        wParam == SHOW_SETTINGS_MAGIC_W && lParam == SHOW_SETTINGS_MAGIC_L) {
+        EnsureTrayIcon(true);
+        ShowSettingsWindow();
+        return 0;
+    }
+
     switch (uMsg) {
     case WM_TIMER:
         if (wParam == TIMER_CHECK_ID && !g_isChecking && g_isRunning) {
@@ -2145,11 +2154,6 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
             }
         }
         break;
-
-    case WM_SHOW_SETTINGS:
-        EnsureTrayIcon(true);
-        ShowSettingsWindow();
-        return 0;
 
     case WM_TRAYICON:
         if (lParam == WM_LBUTTONDBLCLK) {
@@ -2308,11 +2312,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         RunAsAdmin();
     }
 
+    g_wmShowSettings = RegisterWindowMessage("WiFiAutoReconnectMonitor_ShowSettings_v1");
+
     HANDLE hSingleMutex = CreateMutex(NULL, FALSE, "Local\\WiFiAutoReconnectMonitor_SingleInstance");
     if (hSingleMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND hExisting = FindWindow("WiFiMonitorTrayClass", "WiFiMonitor");
-        if (hExisting) {
-            PostMessage(hExisting, WM_SHOW_SETTINGS, 0, 0);
+        if (hExisting && g_wmShowSettings != 0) {
+            PostMessage(hExisting, g_wmShowSettings, SHOW_SETTINGS_MAGIC_W, SHOW_SETTINGS_MAGIC_L);
         } else {
             MessageBox(NULL, "WiFi 自动重连监控程序已在后台运行，请查看系统托盘图标。", "提示", MB_OK | MB_ICONINFORMATION);
         }
@@ -2386,7 +2392,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     // 注册任务栏创建/重建广播消息并放行 UIPI（管理员权限进程接收 explorer.exe 广播所需）
     g_wmTaskbarCreated = RegisterWindowMessage("TaskbarCreated");
     AllowUipiMessage(g_wmTaskbarCreated);
-    AllowUipiMessage(WM_SHOW_SETTINGS);
 
     // 必须使用隐藏顶层窗口而非 HWND_MESSAGE，才能收到 TaskbarCreated 广播和 FindWindow 唤醒
     g_hTrayWnd = CreateWindowEx(WS_EX_TOOLWINDOW, "WiFiMonitorTrayClass", "WiFiMonitor",
